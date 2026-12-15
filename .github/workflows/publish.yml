@@ -1,0 +1,206 @@
+# 사방넷봇 배포: Claude가 구글 드라이브 '사방넷봇 배포함'에 올린 새 버전을 15분마다 확인해 릴리스로 게시
+# 배포 목록(구글 문서)에 새 버전이 적히면 → 조각을 받아 지문 확인 → 설치 zip 조립 → 초안 → 공개(latest)
+# 문제가 있으면 아무것도 공개하지 않고 경고만 남김 (실패 메일 폭탄 방지로 항상 정상 종료)
+name: publish-from-drive
+on:
+  schedule:
+    - cron: '4,19,34,49 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      INDEX_DOC: 10lcfE_4IgvYPdlQABVOgbm_rVtQtn0kaqlAe7pxa7e4
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: 배포함 확인 후 게시
+        run: |
+          cat > publish.py <<'PYEOF'
+          """구글 드라이브 '사방넷봇 배포함'의 배포 목록(구글 문서)을 읽어, 새 버전이면 깃허브 릴리스를 만든다.
+          - 목록 형식(한 줄씩): SBBOT-RELEASE 1 / version X / file 이름 sha256 크기 / chunk 이름 번호 드라이브ID sha256 / zip 실행기파일 / end
+          - 조각을 받아 이어붙이고 지문 확인 → manifest2.json 과 조각 지문 대조 → sabangnet-bot.zip 조립 → 초안 릴리스에 올린 뒤 공개(latest)
+          - 문제가 있으면 아무것도 공개하지 않고 경고만 남김(15분 뒤 다시 시도). 실패 메일 폭탄 방지를 위해 항상 정상 종료."""
+          import hashlib, io, json, os, subprocess, sys, time, urllib.request, zipfile
+          from pathlib import Path
+
+          DOC = os.environ["INDEX_DOC"]
+          REPO = os.environ.get("GH_REPO", "")
+          DRY = os.environ.get("DRY_RUN") == "1"
+          OUT = Path(os.environ.get("OUT_DIR", "out"))
+
+
+          def note(msg: str) -> None:
+              print(msg, flush=True)
+              s = os.environ.get("GITHUB_STEP_SUMMARY")
+              if s:
+                  with open(s, "a", encoding="utf-8") as f:
+                      f.write(msg + "\n\n")
+
+
+          def get(url: str, tries: int = 4) -> bytes:
+              err = None
+              for i in range(tries):
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "sbbot-publish"})
+                      with urllib.request.urlopen(req, timeout=180) as r:
+                          return r.read()
+                  except Exception as e:  # noqa: BLE001
+                      err = e
+                      time.sleep(5 * (i + 1))
+              raise RuntimeError(f"{url[:80]}… 받기 실패: {err}")
+
+
+          def sha(b: bytes) -> str:
+              return hashlib.sha256(b).hexdigest()
+
+
+          def gh(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+              if DRY:
+                  print("[DRY] gh", *args)
+                  return subprocess.CompletedProcess(args, 1 if args[:2] == ("release", "view") else 0, "", "")
+              return subprocess.run(["gh", *args], capture_output=True, text=True, check=check)
+
+
+          def read_index() -> dict | None:
+              if os.environ.get("INDEX_FILE"):  # 로컬 시험용
+                  txt = Path(os.environ["INDEX_FILE"]).read_text(encoding="utf-8-sig")
+              else:
+                  txt = get(f"https://docs.google.com/document/d/{DOC}/export?format=txt").decode("utf-8-sig", "replace")
+              lines = [ln.strip() for ln in txt.replace("\r", "").split("\n") if ln.strip()]
+              if not lines or lines[0] != "SBBOT-RELEASE 1" or lines[-1] != "end":
+                  return None  # 쓰는 중이거나 형식이 아님
+              idx = {"version": None, "files": {}, "zip": None, "notes": ""}
+              for ln in lines[1:-1]:
+                  p = ln.split()
+                  if p[0] == "version":
+                      idx["version"] = p[1]
+                  elif p[0] == "file":
+                      idx["files"][p[1]] = {"sha": p[2], "size": int(p[3]), "chunks": []}
+                  elif p[0] == "chunk":
+                      idx["files"][p[1]]["chunks"].append((int(p[2]), p[3], p[4]))
+                  elif p[0] == "zip":
+                      idx["zip"] = p[1]
+                  elif p[0] == "note":
+                      idx["notes"] = ln[5:]
+              return idx if idx["version"] and idx["files"] else None
+
+
+          def release_state(tag: str) -> str:
+              r = gh("release", "view", tag, "--json", "isDraft,assets", check=False)
+              if r.returncode != 0:
+                  return "none"
+              d = json.loads(r.stdout or "{}")
+              names = {a.get("name") for a in d.get("assets", [])}
+              return "draft" if d.get("isDraft") else ("ok" if "manifest2.json" in names else "broken")
+
+
+          def build(idx: dict) -> list[Path]:
+              OUT.mkdir(parents=True, exist_ok=True)
+              for name, f in idx["files"].items():
+                  data = b""
+                  for n, fid, csha in sorted(f["chunks"]):
+                      b = get(f"https://drive.usercontent.google.com/download?id={fid}&export=download&confirm=t")
+                      if sha(b) != csha:
+                          raise RuntimeError(f"{name} 조각 {n} 지문 다름 (드라이브 파일이 아직 덜 올라갔거나 바뀜)")
+                      data += b
+                  if len(data) != f["size"] or sha(data) != f["sha"]:
+                      raise RuntimeError(f"{name} 지문·크기 다름")
+                  (OUT / name).write_bytes(data)
+              man = json.loads((OUT / "manifest2.json").read_text(encoding="utf-8"))
+              if man.get("version") != idx["version"]:
+                  raise RuntimeError(f"manifest2 버전 {man.get('version')} ≠ 목록 {idx['version']}")
+              blob = b"".join((OUT / p).read_bytes() for p in man["parts"])
+              if sha(blob) != man["sha256"] or len(blob) != man["size"]:
+                  raise RuntimeError("본체 조각을 이어붙인 지문이 manifest2 와 다름")
+              lau = man.get("launcher")
+              if lau and sha((OUT / lau["file"]).read_bytes()) != lau["sha256"]:
+                  raise RuntimeError("실행기 지문이 manifest2 와 다름")
+              assets = [OUT / n for n in idx["files"]]
+              if idx["zip"]:  # 수강생 설치 파일: 사방넷봇\사방넷봇.exe + 사방넷봇\app\(manifest2 + 본체 조각)
+                  zb = io.BytesIO()
+                  with zipfile.ZipFile(zb, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+                      z.writestr("사방넷봇/사방넷봇.exe", (OUT / idx["zip"]).read_bytes())
+                      z.writestr("사방넷봇/app/manifest2.json", (OUT / "manifest2.json").read_bytes())
+                      for p in man["parts"]:
+                          z.writestr(f"사방넷봇/app/{p}", (OUT / p).read_bytes())
+                  (OUT / "sabangnet-bot.zip").write_bytes(zb.getvalue())
+                  assets.append(OUT / "sabangnet-bot.zip")
+              return assets
+
+
+          def publish(idx: dict, assets: list[Path]) -> None:
+              tag = "v" + idx["version"]
+              st = release_state(tag)
+              if st == "ok":
+                  print(f"{tag} 이미 게시됨")
+                  return
+              if st in ("draft", "broken"):
+                  gh("release", "delete", tag, "--yes", "--cleanup-tag", check=False)
+              gh("release", "create", tag, *map(str, assets), "--draft", "--title", tag,
+                 "--notes", idx["notes"] or f"{tag} 자동 게시 (사방넷봇 배포함)")
+              gh("release", "edit", tag, "--draft=false", "--latest")
+              if DRY:
+                  return
+              for i in range(6):  # 공개 주소에서 실제로 받아지는지 확인
+                  time.sleep(10)
+                  try:
+                      if get(f"https://github.com/{REPO}/releases/latest/download/manifest2.json", 2) == (OUT / "manifest2.json").read_bytes():
+                          note(f"✅ {tag} 게시·확인 완료 ({len(assets)}개 파일)")
+                          return
+                  except Exception:  # noqa: BLE001
+                      pass
+              note(f"::warning::{tag} 게시했지만 latest 주소 확인이 아직 안 됨")
+
+
+          def keepalive() -> None:
+              """예약 작업은 저장소 활동이 60일 없으면 꺼짐 → 30일마다 작은 기록 커밋."""
+              if DRY:
+                  return
+              try:
+                  r = gh("api", f"repos/{REPO}/commits?per_page=1", "--jq", ".[0].commit.committer.date", check=False)
+                  last = time.mktime(time.strptime(r.stdout.strip()[:19], "%Y-%m-%dT%H:%M:%S"))
+                  if time.time() - last < 30 * 86400:
+                      return
+                  path = ".github/keepalive.txt"
+                  cur = gh("api", f"repos/{REPO}/contents/{path}", "--jq", ".sha", check=False).stdout.strip()
+                  import base64
+                  body = base64.b64encode(time.strftime("%Y-%m-%d").encode()).decode()
+                  args = ["api", "-X", "PUT", f"repos/{REPO}/contents/{path}", "-f", "message=keepalive", "-f", f"content={body}"]
+                  if cur and not cur.startswith("{"):
+                      args += ["-f", f"sha={cur}"]
+                  gh(*args, check=False)
+              except Exception as e:  # noqa: BLE001
+                  print("keepalive 실패(무시):", e)
+
+
+          def main() -> int:
+              try:
+                  idx = read_index()
+              except Exception as e:  # noqa: BLE001
+                  note(f"::warning::배포 목록을 못 읽음: {e}")
+                  return 0
+              if idx is None:
+                  print("배포 목록 비었거나 작성 중")
+              elif release_state("v" + idx["version"]) == "ok" and not DRY:
+                  print(f"v{idx['version']} 이미 게시됨")
+              else:
+                  try:
+                      publish(idx, build(idx))
+                  except Exception as e:  # noqa: BLE001
+                      note(f"::warning::v{idx['version']} 게시 안 함: {e}")
+              keepalive()
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+
+          PYEOF
+          python3 publish.py
